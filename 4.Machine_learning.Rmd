@@ -1,0 +1,611 @@
+---
+title: "Machine-learning development and external evaluation of candidate miRNAs"
+date: "2026-12-09"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    code_folding: show
+    self_contained: true
+params:
+  input_dir: "inputs/ml"
+  candidate_file: "inputs/candidate.genes.csv"
+  output_dir: "results_ML"
+---
+
+# Environment and parameters
+
+```{r install-packages, eval=FALSE}
+# Install the required analysis packages before the first run.
+install.packages(c('glmnet','randomForestSRC','plsRglm','gbm','caret',
+                  'mboost','e1071','MASS','xgboost','pROC','circlize',
+                  'knitr','rmarkdown','ragg'),repos='https://cloud.r-project.org')
+if(!requireNamespace('BiocManager',quietly=TRUE)) install.packages('BiocManager')
+BiocManager::install('ComplexHeatmap',ask=FALSE,update=FALSE)
+```
+
+```{r setup}
+if(!exists('params')) params <- list(
+  input_dir='inputs/ml',
+  candidate_file='inputs/candidate.genes.csv',
+  output_dir='results_ML')
+if(.Platform$OS.type=='windows') invisible(try(
+  Sys.setlocale('LC_CTYPE','Chinese_China.utf8'),silent=TRUE))
+INPUT_DIR <- normalizePath(params$input_dir,winslash='/',mustWork=TRUE)
+OUT <- params$output_dir
+dir.create(OUT,recursive=TRUE,showWarnings=FALSE)
+OUT <- normalizePath(OUT,winslash='/',mustWork=TRUE)
+SEED <- 99855
+MIN_SELECTED_VAR <- 5  # The final model must retain strictly more than five features.
+options(stringsAsFactors=FALSE)
+knitr::opts_chunk$set(echo=TRUE,warning=FALSE,message=FALSE,error=FALSE,
+                      cache=FALSE,fig.align='center')
+packages <- c('randomForestSRC','glmnet','plsRglm','gbm','caret','mboost',
+              'e1071','MASS','xgboost','ComplexHeatmap','pROC','circlize','ragg')
+missing <- packages[!vapply(packages,requireNamespace,logical(1),quietly=TRUE)]
+if(length(missing)) stop('Missing packages: ',paste(missing,collapse=', '))
+invisible(lapply(packages,function(p) suppressPackageStartupMessages(
+  library(p,character.only=TRUE))))
+write_table <- function(x,name) write.csv(x,file.path(OUT,name),row.names=FALSE,na='')
+```
+
+# Read expression matrices and sample groups
+
+```{r read-data}
+# The local Rdata file contains exp1-exp7 and pd1-pd7 after probe annotation and sample selection.
+# Use GSE112264 for development and five other cohorts for external evaluation; exclude GSE59856.
+raw <- new.env(parent=emptyenv())
+load(file.path(INPUT_DIR,'GEO_CRC_Serum_Validation_Cohorts.Rdata'),envir=raw)
+dataset_names <- c('GSE112264','GSE113486','GSE106817',
+                   'GSE124158','GSE164174','GSE211692')
+source_indices <- c(1,2,3,4,5,7)
+label_fields <- c('characteristics_ch1','characteristics_ch1.3','description',
+                   'characteristics_ch1.1','characteristics_ch1','characteristics_ch1')
+candidate_table <- read.csv(params$candidate_file,check.names=FALSE)
+candidates <- unique(as.character(candidate_table$x))
+stopifnot(length(candidates)==17L,!anyNA(candidates))
+expressions <- annotations <- outcomes <- vector('list',length(dataset_names))
+names(expressions) <- names(annotations) <- names(outcomes) <- dataset_names
+for(i in seq_along(dataset_names)) {
+  mat <- as.matrix(raw[[paste0('exp',source_indices[i])]])
+  pd <- raw[[paste0('pd',source_indices[i])]]
+  stopifnot(!anyDuplicated(colnames(mat)),!anyDuplicated(rownames(pd)))
+  pd <- pd[match(colnames(mat),rownames(pd)),,drop=FALSE]
+  stopifnot(identical(colnames(mat),rownames(pd)))
+  label <- tolower(as.character(pd[[label_fields[i]]]))
+  crc <- grepl('colorectal cancer',label)
+  control <- grepl('non-cancer|no cancer|healthy',label)
+  keep <- !is.na(label) & (crc | control)  # Exclude other cancers and samples without an identified eligible group.
+  storage.mode(mat) <- 'double'
+  expressions[[i]] <- t(mat[,keep,drop=FALSE])
+  annotations[[i]] <- pd[keep,,drop=FALSE]
+  outcomes[[i]] <- as.integer(crc[keep])
+}
+# Order shared features according to their order in the development dataset.
+features <- Reduce(intersect,c(lapply(expressions,colnames),list(candidates)))
+stopifnot(length(features)==17L,setequal(features,candidates))
+write_table(data.frame(miRNA=features,Model_feature=gsub('-','_',features)),
+            'Candidate_features.csv')
+```
+
+# Within-cohort standardization and missing-value handling
+
+```{r prepare-data}
+# Apply Z-score transformation separately within each cohort using its own feature means and standard deviations.
+# After standardization, replace missing values with zero, corresponding to the cohort mean for that miRNA.
+# Retain these samples and record each imputed entry.
+data_list <- list(); cohort_rows <- list(); imputed_rows <- list()
+for(i in seq_along(dataset_names)) {
+  cohort <- dataset_names[i]
+  x <- expressions[[i]][,features,drop=FALSE]
+  stopifnot(!any(is.infinite(x)))
+  z <- scale(x,center=TRUE,scale=TRUE)
+  write_table(data.frame(miRNA=features,Center=attr(z,'scaled:center'),
+                         Scale=attr(z,'scaled:scale')),
+               paste0(cohort,'_Scaling.csv'))
+  stopifnot(all(is.finite(attr(z,'scaled:scale'))),all(attr(z,'scaled:scale')>0))
+  pos <- which(is.na(z),arr.ind=TRUE)
+  imputed_rows[[i]] <- data.frame(Cohort=rep(cohort,nrow(pos)),
+    SampleID=rownames(z)[pos[,1]],miRNA=colnames(z)[pos[,2]],
+    Imputed_Z_score=rep(0,nrow(pos)))
+  z[is.na(z)] <- 0
+  stopifnot(all(is.finite(z)))
+  dt <- data.frame(outcome=outcomes[[i]],z,check.names=FALSE)
+  colnames(dt) <- gsub('-','_',colnames(dt))
+  data_list[[cohort]] <- dt
+  write_table(data.frame(SampleID=rownames(dt),dt,check.names=FALSE),
+              paste0(cohort,'_Model_input.csv'))
+  cohort_rows[[i]] <- data.frame(Cohort=cohort,
+    Role=if(i==1) 'Development' else 'Testing',Before_filter=nrow(x),
+    Imputed_values=nrow(pos),N=nrow(dt),CRC=sum(dt$outcome==1),Control=sum(dt$outcome==0))
+}
+cohort_summary <- do.call(rbind,cohort_rows)
+write_table(cohort_summary,'Cohort_summary.csv')
+write_table(do.call(rbind,imputed_rows),'Imputed_values.csv')
+saveRDS(data_list,file.path(OUT,'Model_inputs.rds'))
+knitr::kable(cohort_summary)
+```
+
+# Classification algorithms and prediction functions
+
+```{r model-functions}
+
+# Dispatch algorithms; two-stage models select features before fitting the classifier.
+RunML <- function(method, Train_set, Train_label, mode = "Model", classVar){
+  method = gsub(" ", "", method) 
+  method_name = gsub("(\\w+)\\[(.+)\\]", "\\1", method)  
+  method_param = gsub("(\\w+)\\[(.+)\\]", "\\2", method) 
+  
+  method_param = switch(
+    EXPR = method_name,
+    "Enet" = list("alpha" = as.numeric(gsub("alpha=", "", method_param))),
+    "Stepglm" = list("direction" = method_param),
+    NULL
+  )
+  message(">> Running [", method_name, "] for [", mode, "] | Params: ", method_param, " | Features: ", ncol(Train_set))
+  
+  args = list("Train_set" = Train_set, "Train_label" = Train_label, "mode" = mode, "classVar" = classVar)
+  args = c(args, method_param)
+  obj <- do.call(what = paste0("Run", method_name), args = args) 
+  
+  if(mode == "Variable") message("   Retained: ", length(obj), " variables.\n") else message("\n")
+  return(obj)
+}
+
+# Penalized regression uses lambda.min from tenfold cross-validation.
+RunEnet <- function(Train_set, Train_label, mode, classVar, alpha){
+  x_mat <- as.matrix(Train_set)
+  cv.fit = cv.glmnet(x = x_mat, y = Train_label[[classVar]], family = "binomial", alpha = alpha, nfolds = 10)
+  fit = glmnet(x = x_mat, y = Train_label[[classVar]], family = "binomial", alpha = alpha, lambda = cv.fit$lambda.min)
+  fit$subFeature = colnames(Train_set)
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(ExtractVar(fit))
+}
+
+RunLasso <- function(Train_set, Train_label, mode, classVar){ RunEnet(Train_set, Train_label, mode, classVar, alpha = 1) }
+RunRidge <- function(Train_set, Train_label, mode, classVar){ RunEnet(Train_set, Train_label, mode, classVar, alpha = 0) }
+
+RunStepglm <- function(Train_set, Train_label, mode, classVar, direction){
+  fit <- step(glm(formula = Train_label[[classVar]] ~ ., family = "binomial", data = as.data.frame(Train_set)), direction = direction, trace = 0)
+  fit$subFeature = colnames(Train_set)
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(ExtractVar(fit))
+}
+
+RunSVM <- function(Train_set, Train_label, mode, classVar){
+  data <- as.data.frame(Train_set)
+  data[[classVar]] <- as.factor(Train_label[[classVar]])
+  fit = svm(formula = eval(parse(text = paste(classVar, "~."))), data= data, probability = T)
+  fit$subFeature = colnames(Train_set)
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(ExtractVar(fit))
+}
+
+RunLDA <- function(Train_set, Train_label, mode, classVar){
+  data <- as.data.frame(Train_set)
+  data[[classVar]] <- as.factor(Train_label[[classVar]])
+  fit = train(eval(parse(text = paste(classVar, "~."))), data = data, method="lda", trControl = trainControl(method = "cv"))
+  fit$subFeature = colnames(Train_set)
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(ExtractVar(fit))
+}
+
+RunglmBoost <- function(Train_set, Train_label, mode, classVar){
+  data <- cbind(Train_set, Train_label[classVar])
+  data[[classVar]] <- as.factor(data[[classVar]])
+  fit <- glmboost(eval(parse(text = paste(classVar, "~."))), data = data, family = Binomial())
+  cvm <- cvrisk(fit, papply = lapply, folds = cv(model.weights(fit), type = "kfold"))
+  fit <- glmboost(eval(parse(text = paste(classVar, "~."))), data = data, family = Binomial(), control = boost_control(mstop = max(mstop(cvm), 40)))
+  fit$subFeature = colnames(Train_set)
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(ExtractVar(fit))
+}
+
+RunplsRglm <- function(Train_set, Train_label, mode, classVar){
+  cv.plsRglm.res = cv.plsRglm(formula = Train_label[[classVar]] ~ ., data = as.data.frame(Train_set), nt=10, verbose = FALSE)
+  fit <- plsRglm(Train_label[[classVar]], as.data.frame(Train_set), modele = "pls-glm-logistic", verbose = F, sparse = T)
+  fit$subFeature = colnames(Train_set)
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(ExtractVar(fit))
+}
+
+# Random forests use 1,000 trees and a terminal-node size of five.
+RunRF <- function(Train_set, Train_label, mode, classVar){
+  rf_nodesize = 5 
+  Train_label[[classVar]] <- as.factor(Train_label[[classVar]])
+  fit <- rfsrc(formula = formula(paste0(classVar, "~.")), data = cbind(Train_set, Train_label[classVar]), ntree = 1000, nodesize = rf_nodesize, importance = T, proximity = T, forest = T)
+  fit$subFeature = colnames(Train_set)
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(ExtractVar(fit))
+}
+
+# GBM uses depth 3 and learning rate 0.001, with tenfold cross-validation to select the number of trees.
+RunGBM <- function(Train_set, Train_label, mode, classVar){
+  fit <- gbm(formula = Train_label[[classVar]] ~ ., data = as.data.frame(Train_set), distribution = 'bernoulli', n.trees = 10000, interaction.depth = 3, n.minobsinnode = 10, shrinkage = 0.001, cv.folds = 10, n.cores = 6)
+  best <- which.min(fit$cv.error)
+  fit <- gbm(formula = Train_label[[classVar]] ~ ., data = as.data.frame(Train_set), distribution = 'bernoulli', n.trees = best, interaction.depth = 3, n.minobsinnode = 10, shrinkage = 0.001, n.cores = 6)
+  fit$subFeature = colnames(Train_set)
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(ExtractVar(fit))
+}
+
+RunXGBoost <- function(Train_set, Train_label, mode, classVar){
+  y_vector <- as.integer(factor(Train_label[[classVar]], levels = sort(unique(Train_label[[classVar]])))) - 1L
+  X_matrix <- data.matrix(Train_set)
+  dtrain_full <- xgb.DMatrix(data = X_matrix, label = y_vector)
+  xgb_params <- list(max_depth = 2, eta = 1, nthread = 2, objective = "binary:logistic", eval_metric = "logloss")
+  cv_res <- quiet(xgb.cv(params = xgb_params, data = dtrain_full, nrounds = 10, nfold = 5, stratified = TRUE, verbose = 0))
+  nround <- which.min(cv_res$evaluation_log$test_logloss_mean)
+  if (length(nround) == 0 || is.na(nround)) nround <- 10
+  fit <- xgb.train(params = xgb_params, data = dtrain_full, nrounds = nround, verbose = 0) 
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(fit$feature_names) 
+}
+
+RunNaiveBayes <- function(Train_set, Train_label, mode, classVar){
+  data <- cbind(Train_set, Train_label[classVar])
+  data[[classVar]] <- as.factor(data[[classVar]])
+  fit <- naiveBayes(eval(parse(text = paste(classVar, "~."))), data = data)
+  fit$subFeature = colnames(Train_set)
+  if (mode == "Model") return(fit)
+  if (mode == "Variable") return(ExtractVar(fit))
+}
+
+quiet <- function(..., messages=FALSE, cat=FALSE){
+  if(!cat){ sink(tempfile()); on.exit(sink()) }
+  out <- if(messages) eval(...) else suppressMessages(eval(...))
+  out
+}
+
+ExtractVar <- function(fit){
+  Feature <- quiet(switch(
+    EXPR = class(fit)[1],
+    "lognet"       = rownames(coef(fit))[which(coef(fit)[, 1] != 0)],
+    "glm"          = names(coef(fit)[!is.na(coef(fit))]),
+    "svm.formula"  = fit$subFeature, 
+    "train"        = fit$coefnames, 
+    "glmboost"     = names(coef(fit)[abs(coef(fit)) > 0]), 
+    "plsRglmmodel" = rownames(fit$Coeffs)[fit$Coeffs != 0], 
+    "rfsrc"        = var.select(fit, verbose = F)$topvars, 
+    "gbm"          = rownames(summary.gbm(fit, plotit = F))[summary.gbm(fit, plotit = F)$rel.inf > 0], 
+    "xgb.Booster"  = fit$feature_names, 
+    "naiveBayes"   = fit$subFeature 
+  ))
+  Feature <- setdiff(Feature, c("(Intercept)", "Intercept"))
+  return(Feature)
+}
+
+# Align prediction features to training order. SVM uses class scores; other models return continuous scores.
+CalPredictScore <- function(fit, new_data, type = "lp"){
+  features <- if (inherits(fit, "xgb.Booster")) fit$feature_names else fit$subFeature
+  
+  align_data <- as.data.frame(matrix(0, nrow = nrow(new_data), ncol = length(features)))
+  colnames(align_data) <- features
+  rownames(align_data) <- rownames(new_data)
+  
+  valid_cols <- intersect(features, colnames(new_data))
+  if(length(valid_cols) > 0) align_data[, valid_cols] <- new_data[, valid_cols]
+  
+  align_data[is.na(align_data)] <- 0
+  
+  RS <- quiet(switch(
+    EXPR = class(fit)[1],
+    "lognet"       = predict(fit, type = 'response', newx = as.matrix(align_data)), 
+    "glm"          = predict(fit, type = 'response', newdata = align_data), 
+    "svm.formula"  = predict(fit, newdata = align_data, probability = T),  
+    "train"        = predict(fit, newdata = align_data, type = "prob")[[2]],
+    "glmboost"     = predict(fit, type = "response", newdata = align_data), 
+    "plsRglmmodel" = {
+      p <- suppressWarnings(tryCatch({
+        res <- predict(fit, newdata = align_data, type = "response")
+        as.numeric(as.vector(res))
+      }, error = function(e) NULL))
+      
+      if (is.null(p) || any(is.na(p))) {
+        coef_df <- fit$Coeffs
+        
+        coef_df[is.na(coef_df)] <- 0 
+        
+        vars <- setdiff(rownames(coef_df), c("Intercept", "(Intercept)"))
+        valid_vars <- intersect(vars, colnames(align_data))
+        
+        mat <- as.matrix(align_data[, valid_vars, drop=FALSE])
+        c_vec <- as.numeric(coef_df[valid_vars, 1])
+        
+        icpt <- 0
+        if ("Intercept" %in% rownames(coef_df)) icpt <- as.numeric(coef_df["Intercept", 1])
+        if ("(Intercept)" %in% rownames(coef_df)) icpt <- as.numeric(coef_df["(Intercept)", 1])
+        
+        eta <- icpt + mat %*% c_vec
+        
+        eta[eta > 50] <- 50
+        eta[eta < -50] <- -50
+        
+        p <- 1 / (1 + exp(-eta))
+      }
+      as.numeric(p)
+    }, 
+    "rfsrc"        = predict(fit, newdata = align_data)$predicted[, "1"],
+    "gbm"          = predict(fit, newdata = align_data, n.trees = fit$n.trees, type = 'response'),
+    "xgb.Booster"  = predict(fit, newdata = as.matrix(align_data)),
+    "naiveBayes"   = predict(object = fit, type = "raw", newdata = align_data)[, "1"]
+  ))
+  
+  RS = as.numeric(unlist(RS))
+  names(RS) = rownames(new_data)
+  return(RS)
+}
+
+```
+
+# Algorithm configurations and model training
+
+```{r algorithm-list}
+methods <- c(
+  "Lasso + Stepglm [both]",
+  "SVM",
+  "glmBoost + SVM",
+  "Ridge",
+  "Lasso + SVM",
+  "glmBoost + Ridge",
+  "Enet [alpha=0.1]",
+  "glmBoost + Enet [alpha=0.1]",
+  "Enet [alpha=0.2]",
+  "Enet [alpha=0.3]",
+  "glmBoost + Enet [alpha=0.3]",
+  "glmBoost + Enet [alpha=0.2]",
+  "Enet [alpha=0.4]",
+  "glmBoost + Enet [alpha=0.4]",
+  "Lasso + glmBoost",
+  "Enet [alpha=0.5]",
+  "glmBoost",
+  "glmBoost + Enet [alpha=0.5]",
+  "Enet [alpha=0.6]",
+  "glmBoost + Enet [alpha=0.6]",
+  "glmBoost + Enet [alpha=0.7]",
+  "glmBoost + Enet [alpha=0.8]",
+  "Enet [alpha=0.8]",
+  "Enet [alpha=0.9]",
+  "Lasso",
+  "Enet [alpha=0.7]",
+  "glmBoost + Enet [alpha=0.9]",
+  "glmBoost + Lasso",
+  "Lasso + plsRglm",
+  "glmBoost + plsRglm",
+  "glmBoost + Stepglm [forward]",
+  "Lasso + Stepglm [forward]",
+  "RF + SVM",
+  "Stepglm [forward]",
+  "plsRglm",
+  "RF + Ridge",
+  "RF + Enet [alpha=0.1]",
+  "RF + plsRglm",
+  "RF + Stepglm [forward]",
+  "RF + Enet [alpha=0.2]",
+  "RF + Enet [alpha=0.3]",
+  "RF + Enet [alpha=0.6]",
+  "RF + Lasso",
+  "RF + Enet [alpha=0.7]",
+  "RF + Enet [alpha=0.5]",
+  "RF + glmBoost",
+  "RF + Enet [alpha=0.9]",
+  "RF + Enet [alpha=0.4]",
+  "RF + Enet [alpha=0.8]",
+  "RF + Stepglm [both]",
+  "RF + Stepglm [backward]",
+  "Stepglm [both] + Ridge",
+  "Stepglm [backward] + Ridge",
+  "Stepglm [both] + plsRglm",
+  "Stepglm [backward] + plsRglm",
+  "Stepglm [both] + Enet [alpha=0.9]",
+  "Stepglm [backward] + Enet [alpha=0.9]",
+  "Stepglm [both] + Enet [alpha=0.1]",
+  "Stepglm [backward] + Enet [alpha=0.1]",
+  "Stepglm [both] + Enet [alpha=0.8]",
+  "Stepglm [backward] + Enet [alpha=0.8]",
+  "Stepglm [both] + Enet [alpha=0.2]",
+  "Stepglm [backward] + Enet [alpha=0.2]",
+  "Stepglm [both] + Lasso",
+  "Stepglm [backward] + Lasso",
+  "Stepglm [both] + Enet [alpha=0.6]",
+  "Stepglm [backward] + Enet [alpha=0.6]",
+  "glmBoost + GBM",
+  "Stepglm [both] + Enet [alpha=0.7]",
+  "Stepglm [backward] + Enet [alpha=0.7]",
+  "Lasso + Stepglm [backward]",
+  "Stepglm [both]",
+  "Stepglm [backward]",
+  "glmBoost + Stepglm [both]",
+  "glmBoost + Stepglm [backward]",
+  "Stepglm [both] + Enet [alpha=0.4]",
+  "Stepglm [backward] + Enet [alpha=0.4]",
+  "Stepglm [both] + Enet [alpha=0.3]",
+  "Stepglm [backward] + Enet [alpha=0.3]",
+  "Stepglm [both] + glmBoost",
+  "Stepglm [backward] + glmBoost",
+  "Stepglm [both] + Enet [alpha=0.5]",
+  "Stepglm [backward] + Enet [alpha=0.5]",
+  "glmBoost + RF",
+  "RF",
+  "Lasso + GBM",
+  "RF + GBM",
+  "GBM",
+  "Stepglm [both] + SVM",
+  "Stepglm [backward] + SVM",
+  "Lasso + RF",
+  "Stepglm [both] + GBM",
+  "Stepglm [backward] + GBM",
+  "Stepglm [both] + RF",
+  "LDA",
+  "glmBoost + LDA",
+  "RF+LDA",
+  "Stepglm [both]+LDA",
+  "Stepglm [backward]+LDA",
+  "Lasso + LDA",
+  "Stepglm [backward] + RF",
+  "XGBoost",
+  "Lasso+XGBoost",
+  "glmBoost+XGBoost",
+  "RF+XGBoost",
+  "Stepglm[both]+XGBoost",
+  "Stepglm[backward]+XGBoost",
+  "NaiveBayes",
+  "Lasso+NaiveBayes",
+  "glmBoost+NaiveBayes",
+  "RF+NaiveBayes",
+  "Stepglm[both]+NaiveBayes",
+  "Stepglm[backward]+NaiveBayes"
+)
+methods <- gsub('-| ','',methods)
+stopifnot(length(methods)==113L,!anyDuplicated(methods))
+write_table(data.frame(Method=methods),'Algorithm_configurations.csv')
+```
+
+```{r model-training, results='hide'}
+# Refit all models on every run; do not load previously fitted models.
+train <- data_list[[1]]
+x <- train[,setdiff(colnames(train),'outcome'),drop=FALSE]
+y <- train[,'outcome',drop=FALSE]
+pre_methods <- unique(unlist(lapply(strsplit(methods,'\\+'),function(v) rev(v)[-1])))
+pre_features <- list()
+warnings_log <- list(); fit_log <- list()
+capture_fit <- function(expr,phase,method) {
+  withCallingHandlers(expr,warning=function(w) {
+    warnings_log[[length(warnings_log)+1L]] <<- data.frame(
+      Phase=phase,Method=method,Warning=conditionMessage(w))
+    invokeRestart('muffleWarning')
+  })
+}
+set.seed(SEED)
+for(method in pre_methods) {
+  pre_features[[method]] <- capture_fit(
+    RunML(method,x,y,mode='Variable',classVar='outcome'),'Feature selection',method)
+}
+pre_features[['simple']] <- colnames(x)
+write_table(do.call(rbind,lapply(names(pre_features),function(m)
+  data.frame(Method=rep(m,length(pre_features[[m]])),Feature=pre_features[[m]]))),
+  'Preselected_features.csv')
+
+# Reset the random seed before the fitting loop and retain the algorithm order.
+models <- selected_features <- list()
+set.seed(SEED)
+for(i in seq_along(methods)) {
+  method <- methods[i]
+  pieces <- strsplit(method,'\\+')[[1]]
+  if(length(pieces)==1L) pieces <- c('simple',pieces)
+  vars <- pre_features[[pieces[1]]]
+  cat(sprintf('[%d/%d] %s\n',i,length(methods),method))
+  fit <- capture_fit(RunML(pieces[2],x[,vars,drop=FALSE],y,
+                           mode='Model',classVar='outcome'),'Model fitting',method)
+  selected <- capture_fit(ExtractVar(fit),'Feature extraction',method)
+  retained <- length(selected)>MIN_SELECTED_VAR
+  fit_log[[i]] <- data.frame(Method=method,Input_features=length(vars),
+    Selected_features=length(selected),Retained=retained)
+  if(retained) {
+    models[[method]] <- fit
+    selected_features[[method]] <- selected
+  }
+  write_table(do.call(rbind,fit_log),'Training_log.csv')
+}
+res <- list(model=models,methods=methods,classVar='outcome',seed=SEED,
+            features=selected_features)
+saveRDS(res,file.path(OUT,'Fitted_models.rds'))
+write_table(do.call(rbind,lapply(names(selected_features),function(m)
+  data.frame(Model=m,Feature=selected_features[[m]]))), 'Model_features.csv')
+if(length(warnings_log)) write_table(do.call(rbind,warnings_log),'Model_warnings.csv')
+stopifnot(length(models)>0)
+```
+
+# External-cohort prediction and AUC
+
+```{r evaluation, results='hide'}
+# pROC determines ROC direction from group medians, following the analysis scoring convention.
+# Save ROC directions and sample-level scores to support AUC recalculation.
+AUC <- matrix(NA_real_,length(models),length(data_list),
+               dimnames=list(names(models),names(data_list)))
+roc_details <- predictions <- list()
+for(m in names(models)) {
+  for(cohort in names(data_list)) {
+    dt <- data_list[[cohort]]
+    score <- as.numeric(CalPredictScore(models[[m]],dt))
+    stopifnot(length(score)==nrow(dt),all(is.finite(score)))
+    roc_obj <- pROC::roc(dt$outcome,score,levels=c(0,1),direction='auto',quiet=TRUE)
+    AUC[m,cohort] <- as.numeric(pROC::auc(roc_obj))
+    roc_details[[length(roc_details)+1L]] <- data.frame(
+      Model=m,Cohort=cohort,N=nrow(dt),Direction=roc_obj$direction,AUC=AUC[m,cohort])
+    predictions[[length(predictions)+1L]] <- data.frame(
+      Model=m,Cohort=cohort,SampleID=rownames(dt),Outcome=dt$outcome,Score=score)
+  }
+}
+write_table(do.call(rbind,predictions),'Predictions.csv')
+write_table(do.call(rbind,roc_details),'ROC_details.csv')
+# The overall average includes development; the testing average includes only the five external cohorts.
+overall <- rowMeans(AUC)
+ordering <- order(overall,decreasing=TRUE)
+AUC <- AUC[ordering,,drop=FALSE]
+auc_table <- data.frame(Model=rownames(AUC),AUC,Overall_average=rowMeans(AUC),
+                        Testing_average=rowMeans(AUC[,-1,drop=FALSE]),check.names=FALSE)
+write_table(auc_table,'AUC_results.csv')
+saveRDS(AUC,file.path(OUT,'AUC_matrix.rds'))
+```
+
+# AUC heatmap
+
+```{r heatmap, fig.width=8.27, fig.height=9.5}
+# Order models by decreasing mean AUC across six cohorts; preserve vector text and graphics in the PDF.
+plot_auc <- function() {
+  font <- grid::gpar(fontfamily='Arial',fontsize=6)
+  colors <- circlize::colorRamp2(c(0.6,0.8,1),c('#7296d0','#FFFFFF','#da83b0'))
+  cohort_colors <- setNames(c('#cc478e','#7296d0','#27d4d0',
+                              '#df433a','#329447','#dda75c'),colnames(AUC))
+  top <- ComplexHeatmap::HeatmapAnnotation(
+    Cohort=colnames(AUC),col=list(Cohort=cohort_colors),
+    show_annotation_name=FALSE,show_legend=FALSE,height=grid::unit(2,'mm'))
+  average_annotation <- function(values,fill) ComplexHeatmap::anno_barplot(
+    values,ylim=c(0,1),bar_width=.8,border=FALSE,
+    gp=grid::gpar(fill=fill,col=NA),width=grid::unit(24,'mm'),
+    add_numbers=TRUE,numbers_gp=font,numbers_offset=grid::unit(-12,'mm'),
+    axis_param=list(at=c(0,.5,1),labels=c('0','0.5','1'),labels_rot=0,gp=font))
+  right <- ComplexHeatmap::rowAnnotation(
+    'Overall average'=average_annotation(round(auc_table$Overall_average,3),'#8aabd4'),
+    'Testing average'=average_annotation(round(auc_table$Testing_average,3),'#dfa2c3'),
+    annotation_name_side='top',annotation_name_rot=0,annotation_name_gp=font,
+    gap=grid::unit(6,'mm'))
+  hm <- ComplexHeatmap::Heatmap(AUC,name='AUC',col=colors,
+    cluster_rows=FALSE,cluster_columns=FALSE,row_names_side='left',
+    row_names_gp=font,column_names_gp=font,column_names_rot=0,
+    column_names_side='top',row_names_max_width=grid::unit(48,'mm'),
+    top_annotation=top,right_annotation=right,
+    width=grid::unit(86,'mm'),height=grid::unit(3.3*nrow(AUC),'mm'),
+    rect_gp=grid::gpar(col=NA),border_gp=grid::gpar(col='#333333',lwd=.8),
+    heatmap_legend_param=list(direction='horizontal',legend_width=grid::unit(70,'mm'),
+      at=seq(.6,1,.1),title_gp=font,labels_gp=font),
+    cell_fun=function(j,i,x,y,w,h,fill) grid::grid.text(
+      sprintf('%.3f',AUC[i,j]),x,y,gp=font))
+  ComplexHeatmap::draw(hm,heatmap_legend_side='bottom',
+    padding=grid::unit(c(8,4,8,4),'mm'))
+}
+grDevices::cairo_pdf(file.path(OUT,'Classification_AUC.pdf'),width=210/25.4,
+                    height=max(220,3.3*nrow(AUC)+40)/25.4,family='Arial')
+plot_auc()
+invisible(dev.off())
+ragg::agg_png(file.path(OUT,'Classification_AUC.png'),width=210/25.4,
+    height=max(220,3.3*nrow(AUC)+40)/25.4,units='in',res=200)
+plot_auc()
+invisible(dev.off())
+knitr::include_graphics(file.path(OUT,'Classification_AUC.png'))
+```
+
+# Save the session environment
+
+```{r session, results='hide'}
+writeLines(capture.output(sessionInfo()),file.path(OUT,'SessionInfo.txt'))
+write_table(data.frame(Package=packages,Version=vapply(packages,function(p)
+  as.character(packageVersion(p)),character(1))),'Package_versions.csv')
+input_files <- c(file.path(INPUT_DIR,'GEO_CRC_Serum_Validation_Cohorts.Rdata'),
+                 normalizePath(params$candidate_file,winslash='/'))
+write_table(data.frame(File=input_files,MD5=unname(tools::md5sum(input_files))),
+            'Input_files.csv')
+```
+

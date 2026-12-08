@@ -1,0 +1,155 @@
+---
+title: "Univariable logistic regression of tissue miRNAs"
+date: "2026-12-09"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+    code_folding: show
+    self_contained: true
+params:
+  input_dir: "inputs/tissue"
+  output_dir: "results_logistic_article"
+---
+
+# Parameter settings
+
+```{r setup}
+if (!exists('params')) params <- list(
+  input_dir='inputs/tissue', output_dir='results_logistic_article')
+INPUT_DIR <- normalizePath(params$input_dir, winslash='/', mustWork=TRUE)
+COUNT_FILE <- file.path(INPUT_DIR,
+  'total_count.xls')
+OUT <- params$output_dir
+dir.create(OUT, recursive=TRUE, showWarnings=FALSE)
+OUT <- normalizePath(OUT, winslash='/', mustWork=TRUE)
+FDR_CUTOFF <- 0.01
+if (.Platform$OS.type=='windows') invisible(try(
+  Sys.setlocale('LC_CTYPE','Chinese_China.utf8'), silent=TRUE))
+options(digits=17)
+knitr::opts_chunk$set(echo=TRUE, warning=TRUE, message=TRUE,
+                      error=FALSE, cache=FALSE)
+write_table <- function(x,name) write.csv(x,file.path(OUT,name),row.names=FALSE,na='')
+```
+
+# Read raw counts and sample groups
+
+```{r read-data}
+# The .xls file is tab-delimited text, with miRNAs in rows and samples in columns.
+# Sample names containing cap indicate Control; all others indicate CRC. Control=0 and CRC=1.
+counts <- as.matrix(read.delim(COUNT_FILE, row.names=1, check.names=FALSE))
+stopifnot(is.numeric(counts), !anyNA(counts), all(is.finite(counts)),
+          all(counts >= 0), all(counts == round(counts)),
+          !anyDuplicated(rownames(counts)), !anyDuplicated(colnames(counts)))
+group <- ifelse(grepl('cap',colnames(counts),fixed=TRUE),'Control','CRC')
+y <- as.integer(group == 'CRC')
+stopifnot(length(y)==97, sum(y==0)==50, sum(y==1)==47)
+metadata <- data.frame(SampleID=colnames(counts), Group=group, CRC_status=y)
+write_table(metadata,'sample_metadata.csv')
+print(table(group))
+cat('Input miRNAs:',nrow(counts),'\n')
+# Fit each of the 2,417 miRNAs and adjust P values across all tests using BH.
+stopifnot(nrow(counts)==2417)
+write_table(data.frame(miRNA=rownames(counts),counts,check.names=FALSE),
+            'model_input_counts.csv')
+```
+
+# Univariable logistic regression
+
+```{r fit-logistic}
+# Fit CRC_status ~ raw count for each miRNA; do not include patient-pair identifiers.
+# OR=exp(beta)；Wald 95%CI=exp(beta ± 1.96×SE)。
+# Record warnings and convergence status for each model.
+fit_one <- function(i) {
+  x <- as.numeric(counts[i,])
+  warnings_seen <- character()
+  row <- data.frame(
+    miRNA=rownames(counts)[i], N=length(y),
+    Beta=NA_real_, SE=NA_real_, OddsRatio=NA_real_, P_value=NA_real_,
+    Lower_CI=NA_real_, Upper_CI=NA_real_, Converged=FALSE,
+    Iterations=NA_integer_, Warnings='', Error='', stringsAsFactors=FALSE)
+
+  # Capture warnings and errors in the output row for the corresponding miRNA.
+  fit <- tryCatch(withCallingHandlers(
+    stats::glm(y ~ x, family=stats::binomial(link='logit')),
+    warning=function(w) {
+      warnings_seen <<- c(warnings_seen,conditionMessage(w))
+      invokeRestart('muffleWarning')
+    }), error=function(e)e)
+  row$Warnings <- paste(unique(warnings_seen),collapse=' | ')
+  if (inherits(fit,'error')) {
+    row$Error <- conditionMessage(fit)
+    return(row)
+  }
+  row$Converged <- isTRUE(fit$converged)
+  row$Iterations <- fit$iter
+  co <- summary(fit)$coefficients
+  if (!'x' %in% rownames(co)) {
+    row$Error <- 'Predictor coefficient unavailable (e.g. constant counts).'
+    return(row)
+  }
+  beta <- co['x','Estimate']
+  se <- co['x','Std. Error']
+  row$Beta <- beta
+  row$SE <- se
+  row$OddsRatio <- exp(beta)
+  row$P_value <- co['x','Pr(>|z|)']
+  row$Lower_CI <- exp(beta - 1.96*se)
+  row$Upper_CI <- exp(beta + 1.96*se)
+  row
+}
+
+results <- do.call(rbind,lapply(seq_len(nrow(counts)),fit_one))
+cat('Models:',nrow(results),
+    '\nNon-converged:',sum(!results$Converged),
+    '\nUnavailable P values:',sum(!is.finite(results$P_value)),
+    '\nModels with warnings:',sum(nzchar(results$Warnings)),'\n')
+```
+
+# BH adjustment and candidate selection
+
+```{r adjust-and-select}
+# Apply BH adjustment to two-sided Wald P values across all 2,417 tests.
+# Select FDR<0.01 without an additional restriction on the direction of the odds ratio.
+results$FDR <- p.adjust(results$P_value, method='BH', n=nrow(results))
+results$Eligible <- results$Converged & is.finite(results$P_value) &
+                    is.finite(results$Beta) & is.finite(results$SE)
+results$Selected <- results$Eligible & !is.na(results$FDR) & results$FDR < FDR_CUTOFF
+results <- results[order(results$P_value,na.last=TRUE),]
+rownames(results) <- NULL
+selected <- results[results$Selected,]
+
+write_table(results,'logistic_all_results.csv')
+write_table(selected,'logistic_FDR_lt_0.01.csv')
+write_table(data.frame(miRNA=selected$miRNA),'logistic_candidate_names.csv')
+write_table(results[!results$Eligible | nzchar(results$Warnings) | nzchar(results$Error),],
+            'model_diagnostics_to_review.csv')
+summary_table <- data.frame(
+  N_samples=ncol(counts), N_CRC=sum(y==1), N_Control=sum(y==0),
+  N_miRNAs=nrow(results), FDR_cutoff=FDR_CUTOFF,
+  N_selected=nrow(selected), N_selected_OR_gt_1=sum(selected$OddsRatio>1),
+  N_selected_OR_lt_1=sum(selected$OddsRatio<1))
+write_table(summary_table,'analysis_summary.csv')
+knitr::kable(summary_table,row.names=FALSE)
+```
+
+# Preview results
+
+```{r result-preview}
+preview <- head(results[,c('miRNA','OddsRatio','Lower_CI','Upper_CI','P_value','FDR','Selected')],20)
+preview[,2:6] <- lapply(preview[,2:6],signif,digits=6)
+knitr::kable(preview,row.names=FALSE)
+```
+
+# Save results and the session environment
+
+```{r provenance}
+write_table(data.frame(File=normalizePath(COUNT_FILE,winslash='/'),
+                       MD5=unname(tools::md5sum(COUNT_FILE))),'input_manifest.csv')
+saveRDS(list(FDR_cutoff=FDR_CUTOFF,metadata=metadata,results=results,
+             selected_names=selected$miRNA),file.path(OUT,'logistic_analysis.rds'))
+capture.output(sessionInfo(),file=file.path(OUT,'sessionInfo.txt'))
+cat('Samples:',ncol(counts),'\nmiRNAs tested:',nrow(results),
+    '\nFDR < 0.01 candidates:',nrow(selected),'\nOutput:',OUT,'\n')
+sessionInfo()
+```

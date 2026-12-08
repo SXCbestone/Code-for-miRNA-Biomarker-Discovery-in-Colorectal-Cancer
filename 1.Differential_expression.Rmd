@@ -1,0 +1,271 @@
+---
+title: "Differential expression analysis and volcano plot"
+date: "2026-12-09"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    code_folding: show
+    self_contained: true
+params:
+  input_dir: "inputs/tissue"
+  output_dir: "results_DEG_article"
+---
+
+# Environment and parameters
+
+```{r install-packages, eval=FALSE}
+# Install once; do not automatically update package versions on every run.
+if (!requireNamespace('BiocManager', quietly=TRUE))
+  install.packages('BiocManager', repos='https://cloud.r-project.org')
+BiocManager::install(c('DESeq2','edgeR','limma'), ask=FALSE, update=FALSE)
+install.packages(c('knitr','rmarkdown'), repos='https://cloud.r-project.org')
+```
+
+```{r setup}
+# Use YAML paths when knitting and the same defaults for interactive execution.
+if (!exists('params')) params <- list(input_dir='inputs/tissue', output_dir='results_DEG_article')
+INPUT_DIR <- normalizePath(params$input_dir, winslash='/', mustWork=TRUE)
+COUNT_FILE <- file.path(INPUT_DIR, 'total_count.xls')
+OUT <- params$output_dir
+dir.create(OUT, recursive=TRUE, showWarnings=FALSE)
+OUT <- normalizePath(OUT, winslash='/', mustWork=TRUE)
+
+# Candidate selection parameters.
+P_CUTOFF <- 0.05
+LOG2FC_CUTOFF <- 1
+NONZERO_FRACTION <- 0.50
+PLOT_FDR_CUTOFF <- 0.05       # Controls volcano-plot highlighting and the horizontal reference line only.
+set.seed(20261209)
+options(digits=17)
+if (.Platform$OS.type=='windows') invisible(try(Sys.setlocale('LC_CTYPE','Chinese_China.utf8'),silent=TRUE))
+knitr::opts_chunk$set(echo=TRUE, warning=TRUE, message=TRUE, error=FALSE,
+                      cache=FALSE, fig.align='center')
+
+needed <- c('DESeq2','edgeR','limma')
+missing <- needed[!vapply(needed, requireNamespace, logical(1), quietly=TRUE)]
+if(length(missing)) stop('Missing packages: ', paste(missing,collapse=', '), '. Run the installation chunk first.')
+write_table <- function(x,name) write.csv(x,file.path(OUT,name),row.names=FALSE,na='')
+cat('Input:',COUNT_FILE,'\nOutput:',OUT,'\n')
+```
+
+# Read raw counts
+
+```{r read-counts}
+# The .xls file is tab-delimited text, with miRNAs in rows and samples in columns.
+# Use raw non-negative integer counts without TPM or log transformation.
+raw <- read.delim(COUNT_FILE, row.names=1, check.names=FALSE)
+counts <- as.matrix(raw)
+stopifnot(is.numeric(counts), !anyNA(counts), all(is.finite(counts)),
+          all(counts>=0), all(counts==round(counts)),
+          !anyDuplicated(rownames(counts)), !anyDuplicated(colnames(counts)))
+cat('Before filtering:',nrow(counts),'miRNAs x',ncol(counts),'samples\n')
+counts[seq_len(3),seq_len(4)]
+```
+
+# Assign groups and filter expression
+
+```{r groups-and-filter}
+# Sample names containing cap indicate Control; all others indicate CRC. Control is the reference level.
+# Retain miRNAs with non-zero counts in strictly more than 50% of samples.
+condition <- factor(ifelse(grepl('cap',colnames(counts),fixed=TRUE),'Control','CRC'),
+                    levels=c('Control','CRC'))
+metadata <- data.frame(SampleID=colnames(counts), condition=condition)
+stopifnot(ncol(counts)==97, sum(condition=='Control')==50, sum(condition=='CRC')==47)
+print(table(condition))
+
+keep <- rowSums(counts>0) > NONZERO_FRACTION*ncol(counts)
+write_table(data.frame(miRNA=rownames(counts),Nonzero_samples=rowSums(counts>0),Retained=keep),
+            'filter_audit.csv')
+counts <- counts[keep,,drop=FALSE]
+write_table(metadata,'sample_metadata.csv')
+write_table(data.frame(miRNA=rownames(counts),counts,check.names=FALSE),'filtered_counts.csv')
+cat('Retained miRNAs:',nrow(counts),'\n')
+
+# Use one metadata row per sample, in the same order as the count-matrix columns.
+coldata <- data.frame(condition=condition,row.names=colnames(counts))
+design <- model.matrix(~condition)
+stopifnot(identical(rownames(coldata),colnames(counts)))
+```
+
+# Differential expression analysis
+
+## DESeq2
+
+```{r deseq2}
+# Include condition only; test CRC versus Control using a Wald test.
+# Do not apply log2 fold-change shrinkage.
+dds <- DESeq2::DESeqDataSetFromMatrix(countData=counts,colData=coldata,design=~condition)
+dds <- DESeq2::DESeq(dds,parallel=FALSE)
+res_deseq <- as.data.frame(DESeq2::results(dds,contrast=c('condition','CRC','Control')))
+head(res_deseq)
+```
+
+## edgeR
+
+```{r edger}
+# Use TMM normalization, GLM dispersion estimation and a likelihood-ratio test.
+y <- edgeR::DGEList(counts=counts,group=condition)
+y <- edgeR::calcNormFactors(y,method='TMM')
+y <- edgeR::estimateGLMCommonDisp(y,design)
+y <- edgeR::estimateGLMTrendedDisp(y,design)
+y <- edgeR::estimateGLMTagwiseDisp(y,design)
+fit_edge <- edgeR::glmFit(y,design)
+test_edge <- edgeR::glmLRT(fit_edge,coef=2)
+res_edge <- as.data.frame(edgeR::topTags(test_edge,n=Inf,sort.by='none'))
+head(res_edge)
+```
+
+## limma-voom
+
+```{r limma-voom}
+# Use TMM and quantile normalization with a fixed LOWESS span of 0.5.
+# Disable adaptive smoothing and use the legacy empirical Bayes estimator.
+y_limma <- edgeR::calcNormFactors(edgeR::DGEList(counts=counts),method='TMM')
+voom_args <- list(counts=y_limma,design=design,normalize.method='quantile',span=.5,plot=FALSE)
+if('adaptive.span' %in% names(formals(limma::voom))) voom_args$adaptive.span <- FALSE
+v <- do.call(limma::voom,voom_args)
+
+ebayes_args <- list(fit=limma::lmFit(v,design))
+if('legacy' %in% names(formals(limma::eBayes))) ebayes_args$legacy <- TRUE
+fit_limma <- do.call(limma::eBayes,ebayes_args)
+res_limma <- limma::topTable(fit_limma,coef=2,number=Inf,sort.by='none')
+head(res_limma)
+```
+
+# Compile differential-expression results and calculate the intersection
+
+```{r intersection}
+# Select raw P<0.05 and log2FC>=1 within each method, then intersect the three sets.
+# Retain FDR values separately for volcano-plot visualization.
+standardize <- function(d, lfc, p, fdr) {
+  data.frame(miRNA=rownames(d), log2FC=d[[lfc]], P_value=d[[p]], FDR=d[[fdr]],
+             Up_CRC=!is.na(d[[p]]) & d[[p]] < P_CUTOFF & !is.na(d[[lfc]]) & d[[lfc]] >= LOG2FC_CUTOFF)
+}
+results <- list(DESeq2=standardize(res_deseq,'log2FoldChange','pvalue','padj'),
+                edgeR=standardize(res_edge,'logFC','PValue','FDR'),
+                limma=standardize(res_limma,'logFC','P.Value','adj.P.Val'))
+full <- list(DESeq2=res_deseq, edgeR=res_edge, limma=res_limma)
+for (nm in names(results)) {
+  write_table(results[[nm]], paste0(nm,'_results.csv'))
+  write_table(data.frame(miRNA=rownames(full[[nm]]),full[[nm]],check.names=FALSE), paste0(nm,'_full_results.csv'))
+}
+up <- lapply(results, function(d) d$miRNA[d$Up_CRC])
+shared <- sort(Reduce(intersect, up))
+write_table(data.frame(miRNA=shared), 'CRC_up_intersection.csv')
+membership <- data.frame(miRNA=rownames(counts))
+for (nm in names(up)) membership[[nm]] <- membership$miRNA %in% up[[nm]]
+membership$In_all_three <- membership$DESeq2 & membership$edgeR & membership$limma
+write_table(membership, 'three_method_membership.csv')
+candidate_summary <- data.frame(Method=c(names(up),'Intersection'), N_up=c(lengths(up),length(shared)))
+write_table(candidate_summary, 'candidate_counts.csv')
+knitr::kable(candidate_summary, row.names=FALSE)
+saveRDS(list(mode="refit_from_counts", parameters=list(P=P_CUTOFF,log2FC=LOG2FC_CUTOFF,nonzero=NONZERO_FRACTION),
+             results=results, intersection=shared),file.path(OUT,'analysis_results.rds'))
+```
+
+# Prepare volcano-plot data
+
+```{r volcano-data}
+# Use DESeq2 log2FC and -log10(BH FDR) for the volcano plot.
+# Highlight points with FDR<0.05 and |log2FC|>=1.
+plotdata <- results$DESeq2
+plotdata$neg_log10_FDR <- -log10(pmax(plotdata$FDR,.Machine$double.xmin))
+plotdata$Highlight <- !is.na(plotdata$FDR) & plotdata$FDR < PLOT_FDR_CUTOFF &
+                      !is.na(plotdata$log2FC) & abs(plotdata$log2FC)>=LOG2FC_CUTOFF
+write_table(plotdata,'volcano_source.csv')
+cat('Finite plotting rows:',sum(is.finite(plotdata$neg_log10_FDR)&is.finite(plotdata$log2FC)),
+    '\nMaximum -log10(FDR):',max(plotdata$neg_log10_FDR,na.rm=TRUE),'\n')
+```
+
+# Draw the volcano plot
+
+```{r plot-functions}
+# Use base R/grid without ggplot2. The plotting region is 35 x 35 mm; the canvas is 52 x 55 mm.
+# Use Arial 6 pt, a bold 8 pt panel label, 0.6 pt lines and outward major/minor ticks of 2/1 pt.
+# Export vector PDF/SVG; Cairo SVG may convert text to vector outlines. PNG is for preview only.
+draw_volcano <- function(d, log2fc_cutoff=LOG2FC_CUTOFF, fdr_cutoff=PLOT_FDR_CUTOFF) {
+  library(grid)
+  d <- d[is.finite(d$log2FC)&is.finite(d$neg_log10_FDR),]
+  xlim <- range(c(-7.2,7.2,d$log2FC))
+  ylim <- c(-4,max(145,max(d$neg_log10_FDR)*1.13))
+  grid.newpage()
+  # In grid, lwd=1 is approximately 0.75 pt; use lwd=0.8 for 0.6 pt.
+  gp <- gpar(fontfamily='Arial',fontsize=6,lwd=.6/.75,col='#222222',lineend='butt')
+  pushViewport(viewport(gp=gp))
+  pushViewport(viewport(x=unit(12,'mm'),y=unit(10,'mm'),width=unit(35,'mm'),height=unit(35,'mm'),
+                        just=c('left','bottom'),xscale=xlim,yscale=ylim,name='panel'))
+  # Draw reference lines and points inside the plotting region.
+  pushViewport(viewport(clip='on',xscale=xlim,yscale=ylim))
+  grid.segments(unit(c(-log2fc_cutoff,log2fc_cutoff),'native'),unit(-4,'native'),unit(c(-log2fc_cutoff,log2fc_cutoff),'native'),unit(130,'native'),gp=gpar(col='#626262',lty='22'))
+  grid.segments(unit(xlim[1],'native'),unit(-log10(fdr_cutoff),'native'),unit(xlim[2],'native'),unit(-log10(fdr_cutoff),'native'),gp=gpar(col='#626262',lty='22'))
+  # Increase point area with -log10(FDR), retaining small points in dense regions.
+  radius <- (.08+.23*sqrt(pmin(d$neg_log10_FDR,140)/120))/2
+  ord <- order(d$Highlight)
+  grid.circle(x=unit(d$log2FC[ord],'native'),y=unit(d$neg_log10_FDR[ord],'native'),r=unit(radius[ord],'mm'),
+              gp=gpar(fill=ifelse(d$Highlight[ord],'#20ADC0','#C5CED0'),col=NA))
+  popViewport()
+  grid.rect(gp=gpar(fill=NA))
+  xt <- seq(ceiling(xlim[1]/2)*2,floor(xlim[2]/2)*2,by=2)
+  yt <- seq(0,floor(ylim[2]/40)*40,by=40)
+  xm <- setdiff(seq(ceiling(xlim[1]),floor(xlim[2])),xt)
+  ym <- setdiff(seq(0,floor(ylim[2]/20)*20,by=20),yt)
+  grid.segments(unit(xt,'native'),unit(0,'npc'),unit(xt,'native'),unit(-2,'pt'))
+  grid.segments(unit(xm,'native'),unit(0,'npc'),unit(xm,'native'),unit(-1,'pt'))
+  grid.segments(unit(0,'npc'),unit(yt,'native'),unit(-2,'pt'),unit(yt,'native'))
+  grid.segments(unit(0,'npc'),unit(ym,'native'),unit(-1,'pt'),unit(ym,'native'))
+  grid.text(xt,x=unit(xt,'native'),y=unit(-3.8,'pt'),just='top')
+  grid.text(yt,x=unit(-3.8,'pt'),y=unit(yt,'native'),just='right')
+  grid.text('log2FC',y=unit(-7,'mm'))
+  grid.text('−log10(FDR)',x=unit(-9,'mm'),rot=90)
+  # Place a frameless point-size legend inside the plotting region.
+  grid.text('−log10(FDR)',x=unit(.075,'npc'),y=unit(.94,'npc'),just='left')
+  for(i in seq_along(c(30,60,90))) {
+    z<-c(30,60,90)[i]; pos<-.51+(i-1)*.165
+    grid.circle(unit(pos,'npc'),unit(.94,'npc'),r=unit((.08+.23*sqrt(z/120))/2,'mm'),gp=gpar(fill='#555555',col=NA))
+    grid.text(z,x=unit(pos+.025,'npc'),y=unit(.94,'npc'),just='left')
+  }
+  grid.text('Control',x=unit(.2,'npc'),y=unit(1,'npc')+unit(4.8,'mm'),gp=gpar(col='#7296D0'))
+  grid.text('CRC',x=unit(.8,'npc'),y=unit(1,'npc')+unit(4.8,'mm'),gp=gpar(col='#DA83B0'))
+  grid.segments(unit(.36,'npc'),unit(1,'npc')+unit(2,'mm'),unit(.03,'npc'),unit(1,'npc')+unit(2,'mm'),
+                arrow=arrow(length=unit(1,'mm')),gp=gpar(col='#7296D0'))
+  grid.segments(unit(.64,'npc'),unit(1,'npc')+unit(2,'mm'),unit(.97,'npc'),unit(1,'npc')+unit(2,'mm'),
+                arrow=arrow(length=unit(1,'mm')),gp=gpar(col='#DA83B0'))
+  popViewport()
+  grid.text('b',x=unit(1.5,'mm'),y=unit(52,'mm'),just='left',gp=gpar(fontsize=8,fontface='bold'))
+  popViewport()
+}
+
+draw_volcano_files <- function(d,out) {
+  cairo_pdf(file.path(out,'DESeq2_volcano_35mm.pdf'),width=52/25.4,height=55/25.4,family='Arial')
+  draw_volcano(d);dev.off()
+  # Cairo SVG typically outlines text, preserving Arial glyphs without requiring the font on the receiving system.
+  svg(file.path(out,'DESeq2_volcano_35mm.svg'),width=52/25.4,height=55/25.4,family='Arial')
+  draw_volcano(d);dev.off()
+  png(file.path(out,'DESeq2_volcano_preview.png'),width=52,height=55,units='mm',res=600,type='cairo',family='Arial')
+  draw_volcano(d);dev.off()
+}
+```
+
+# Export figures and preview
+
+```{r export-plot}
+draw_volcano_files(plotdata,OUT)
+cat('Figures saved to:',OUT,'\n')
+```
+
+```{r show-plot, echo=FALSE, out.width='420px'}
+knitr::include_graphics(file.path(OUT,'DESeq2_volcano_preview.png'))
+```
+
+# Save input provenance and the session environment
+
+```{r save-provenance}
+write_table(data.frame(File=normalizePath(COUNT_FILE,winslash='/'),
+                       MD5=unname(tools::md5sum(COUNT_FILE))),'input_manifest.csv')
+capture.output(sessionInfo(),file=file.path(OUT,'sessionInfo.txt'))
+print(candidate_summary,row.names=FALSE)
+cat('Output directory:',OUT,'\n')
+sessionInfo()
+```

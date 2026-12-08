@@ -1,0 +1,420 @@
+---
+title: "miRNA co-expression network analysis of GSE59856"
+date: "2026-12-09"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    code_folding: show
+    self_contained: true
+params:
+  input_dir: "inputs/wgcna"
+  output_dir: "results_WGCNA"
+---
+
+# Environment and parameters
+
+```{r install-packages, eval=FALSE}
+# Install the required R packages before the first run.
+if (!requireNamespace('BiocManager',quietly=TRUE))
+  install.packages('BiocManager',repos='https://cloud.r-project.org')
+BiocManager::install(c('WGCNA','Biobase'),ask=FALSE,update=FALSE)
+install.packages(c('knitr','rmarkdown'),repos='https://cloud.r-project.org')
+```
+
+```{r setup}
+if (!exists('params')) params <- list(
+  input_dir='inputs/wgcna',output_dir='results_WGCNA')
+INPUT_DIR <- normalizePath(params$input_dir,winslash='/',mustWork=TRUE)
+GEO_FILE <- file.path(INPUT_DIR,'GSE59856_eSet.Rdata')
+ANNOTATION_FILE <- file.path(INPUT_DIR,'GPL18941.txt')
+OUT <- params$output_dir
+dir.create(OUT,recursive=TRUE,showWarnings=FALSE)
+OUT <- normalizePath(OUT,winslash='/',mustWork=TRUE)
+
+# Network construction parameters.
+N_TOP_MIRNA <- 1500
+POWERS <- c(1:10,seq(12,30,2))
+SCALE_FREE_R2 <- 0.85
+MIN_MODULE_SIZE <- 30
+DEEP_SPLIT <- 2
+MERGE_CUT_HEIGHT <- 0.25
+SELECTED_MODULES <- c('turquoise','brown')
+N_TOM_PLOT <- 1000
+SEED <- 54321
+
+if (.Platform$OS.type=='windows') invisible(try(
+  Sys.setlocale('LC_CTYPE','Chinese_China.utf8'),silent=TRUE))
+options(stringsAsFactors=FALSE,digits=17)
+knitr::opts_chunk$set(echo=TRUE,warning=TRUE,message=TRUE,error=FALSE,
+                      cache=FALSE,fig.align='center')
+needed <- c('WGCNA','Biobase')
+missing <- needed[!vapply(needed,requireNamespace,logical(1),quietly=TRUE)]
+if(length(missing)) stop('Missing packages: ',paste(missing,collapse=', '))
+suppressPackageStartupMessages(library(WGCNA))
+WGCNA::disableWGCNAThreads()
+set.seed(SEED)
+write_table <- function(x,name) write.csv(x,file.path(OUT,name),row.names=FALSE,na='')
+
+# Export vector PDF files and PNG previews for the report.
+export_plot <- function(name,draw,width_mm=150,height_mm=90) {
+  grDevices::cairo_pdf(file.path(OUT,paste0(name,'.pdf')),
+                       width=width_mm/25.4,height=height_mm/25.4,family='Arial')
+  tryCatch({par(family='Arial',ps=6,lwd=.6/.75);draw()},finally=dev.off())
+  grDevices::png(file.path(OUT,paste0(name,'.png')),
+                 width=width_mm,height=height_mm,units='mm',res=300,type='cairo',family='Arial')
+  tryCatch({par(family='Arial',ps=6,lwd=.6/.75);draw()},finally=dev.off())
+}
+```
+
+# Read GEO expression data and sample metadata
+
+```{r read-geo}
+# Read expression values and phenotypes from the local GEO object without downloading again.
+geo_env <- new.env()
+load(GEO_FILE,envir=geo_env)
+eset <- geo_env$gset[[1]]
+expression_raw <- Biobase::exprs(eset)
+phenotype <- Biobase::pData(eset)
+phenotype <- phenotype[colnames(expression_raw),,drop=FALSE]
+stopifnot(identical(rownames(phenotype),colnames(expression_raw)))
+
+# Include colon cancer and healthy controls only; exclude other disease groups from the network.
+disease <- gsub(' ','_',phenotype[['disease state:ch1']],fixed=TRUE)
+include <- disease %in% c('healthy_control','colon_cancer')
+expression_raw <- expression_raw[,include,drop=FALSE]
+phenotype <- phenotype[include,,drop=FALSE]
+group <- factor(disease[include],levels=c('healthy_control','colon_cancer'))
+metadata <- data.frame(SampleID=colnames(expression_raw),Group=group,
+                       CRC=as.integer(group=='colon_cancer'),
+                       Healthy=as.integer(group=='healthy_control'))
+stopifnot(ncol(expression_raw)==200,sum(metadata$CRC)==50,sum(metadata$Healthy)==150)
+write_table(metadata,'sample_metadata.csv')
+print(table(group))
+```
+
+# Annotate probes and handle missing values
+
+```{r annotate-expression}
+# GPL18941.txt is the GEO platform annotation file; its header is on line 6.
+annotation <- read.delim(ANNOTATION_FILE,skip=5,check.names=FALSE,
+                          quote='',comment.char='')
+idx <- match(rownames(expression_raw),annotation$ID)
+symbols <- annotation$miRNA_ID_LIST[idx]
+stopifnot(!anyNA(idx),!anyNA(symbols),all(nzchar(symbols)),!anyDuplicated(symbols))
+probe_map <- data.frame(ProbeID=rownames(expression_raw),miRNA=symbols)
+write_table(probe_map,'probe_annotation.csv')
+expression <- expression_raw
+rownames(expression) <- symbols
+
+# The input contains processed microarray expression values; do not log-transform again.
+# Replace missing expression values with zero and record each affected entry.
+na_index <- which(is.na(expression),arr.ind=TRUE)
+missing_values <- data.frame(miRNA=rownames(expression)[na_index[,1]],
+                             SampleID=colnames(expression)[na_index[,2]])
+write_table(missing_values,'missing_expression_filled_zero.csv')
+expression[is.na(expression)] <- 0
+stopifnot(all(is.finite(expression)),!anyDuplicated(colnames(expression)))
+write_table(data.frame(miRNA=rownames(expression),expression,check.names=FALSE),
+            'annotated_expression.csv')
+cat('miRNAs:',nrow(expression),'Samples:',ncol(expression),'\n')
+
+export_plot('01_expression_distribution',function() {
+  par(mar=c(3,4,2,1))
+  boxplot(expression,outline=FALSE,names=FALSE,ylab='Expression',xlab='Samples',
+           col=ifelse(metadata$CRC==1,'#DA83B0','#7296D0'),border='#555555')
+},180,80)
+```
+
+```{r show-expression, echo=FALSE, out.width='85%'}
+knitr::include_graphics(file.path(OUT,'01_expression_distribution.png'))
+```
+
+# Select variable miRNAs and perform sample quality control
+
+```{r select-features}
+# Select the top 1,500 miRNAs by decreasing MAD; transpose to samples in rows and miRNAs in columns.
+mad_values <- apply(expression,1,stats::mad)
+rank_index <- order(mad_values,decreasing=TRUE)
+selected_index <- head(rank_index,N_TOP_MIRNA)
+write_table(data.frame(miRNA=rownames(expression),MAD=mad_values,
+                       Included=seq_len(nrow(expression))%in%selected_index),
+            'MAD_feature_selection.csv')
+datExpr <- t(expression[selected_index,,drop=FALSE])
+gsg <- WGCNA::goodSamplesGenes(datExpr,verbose=3)
+write_table(data.frame(SampleID=rownames(datExpr),GoodSample=gsg$goodSamples),
+            'sample_quality.csv')
+write_table(data.frame(miRNA=colnames(datExpr),GoodGene=gsg$goodGenes),'miRNA_quality.csv')
+datExpr <- datExpr[gsg$goodSamples,gsg$goodGenes,drop=FALSE]
+
+# Align phenotypes to the sample order of the final expression matrix.
+metadata <- metadata[match(rownames(datExpr),metadata$SampleID),,drop=FALSE]
+stopifnot(identical(metadata$SampleID,rownames(datExpr)))
+datTraits <- data.frame(CRC=metadata$CRC,Healthy=metadata$Healthy,row.names=metadata$SampleID)
+write_table(metadata,'network_sample_metadata.csv')
+write_table(data.frame(SampleID=rownames(datExpr),datExpr,check.names=FALSE),'network_expression.csv')
+sampleTree <- hclust(dist(datExpr),method='average')
+
+export_plot('02_sample_clustering',function() {
+  par(mar=c(2,4,2,1))
+  plot(sampleTree,main='Sample clustering',xlab='',sub='',cex=.5,hang=-1)
+},180,100)
+traitColors <- WGCNA::numbers2colors(datTraits,signed=FALSE)
+export_plot('03_sample_traits',function() {
+  WGCNA::plotDendroAndColors(sampleTree,traitColors,groupLabels=names(datTraits),
+                            main='Sample dendrogram and traits',dendroLabels=FALSE)
+},180,100)
+```
+
+```{r show-sample-qc, echo=FALSE, out.width='85%'}
+knitr::include_graphics(file.path(OUT,c('02_sample_clustering.png','03_sample_traits.png')))
+```
+
+# Select the soft-thresholding power
+
+```{r soft-threshold}
+# Select the first power reaching the specified scale-free fit threshold.
+sft <- WGCNA::pickSoftThreshold(datExpr,powerVector=POWERS,
+                                RsquaredCut=SCALE_FREE_R2,networkType='unsigned',verbose=5)
+power <- sft$powerEstimate
+if(is.na(power)) stop('No power met the specified scale-free fit threshold.')
+write_table(sft$fitIndices,'soft_threshold_fit.csv')
+write_table(data.frame(Power=power,Scale_free_R2_cutoff=SCALE_FREE_R2),'selected_power.csv')
+print(power)
+export_plot('04_soft_threshold',function() {
+  par(mfrow=c(1,2),mar=c(4,4,2,1))
+  fit_score <- -sign(sft$fitIndices[,3])*sft$fitIndices[,2]
+  plot(sft$fitIndices[,1],fit_score,type='n',xlab='Soft threshold (power)',
+       ylab='Scale-free topology fit (signed R2)',main='Scale independence')
+  text(sft$fitIndices[,1],fit_score,labels=POWERS,cex=.8,col='#DA83B0')
+  abline(h=SCALE_FREE_R2,col='#777777',lty=2)
+  plot(sft$fitIndices[,1],sft$fitIndices[,5],type='n',
+       xlab='Soft threshold (power)',ylab='Mean connectivity',main='Mean connectivity')
+  text(sft$fitIndices[,1],sft$fitIndices[,5],labels=POWERS,cex=.8,col='#7296D0')
+},150,75)
+```
+
+```{r show-power, echo=FALSE, out.width='85%'}
+knitr::include_graphics(file.path(OUT,'04_soft_threshold.png'))
+```
+
+# Construct the co-expression network and identify modules
+
+```{r build-network}
+set.seed(SEED)
+net <- WGCNA::blockwiseModules(datExpr,power=power,
+  networkType='unsigned',TOMType='unsigned',maxBlockSize=5000,
+  minModuleSize=MIN_MODULE_SIZE,reassignThreshold=0,
+  mergeCutHeight=MERGE_CUT_HEIGHT,deepSplit=DEEP_SPLIT,
+  numericLabels=TRUE,pamRespectsDendro=FALSE,
+  randomSeed=SEED,nThreads=1,saveTOMs=TRUE,
+  saveTOMFileBase=file.path(OUT,'network_TOM'),verbose=3)
+moduleColors <- WGCNA::labels2colors(net$colors)
+names(moduleColors) <- colnames(datExpr)
+module_assignment <- data.frame(miRNA=colnames(datExpr),
+                                ModuleLabel=unname(net$colors),ModuleColor=unname(moduleColors))
+write_table(module_assignment,'module_assignment.csv')
+module_summary <- as.data.frame(table(Module=moduleColors))
+names(module_summary)[2] <- 'N_miRNAs'
+write_table(module_summary,'module_summary.csv')
+knitr::kable(module_summary,row.names=FALSE)
+
+export_plot('05_miRNA_dendrogram_modules',function() {
+  WGCNA::plotDendroAndColors(net$dendrograms[[1]],
+    moduleColors[net$blockGenes[[1]]],'Module colors',dendroLabels=FALSE,
+    hang=.03,addGuide=TRUE,guideHang=.05)
+},180,85)
+
+# Export a separate miRNA list for each module.
+genes <- split(colnames(datExpr),moduleColors)
+for (m in names(genes)) writeLines(genes[[m]],file.path(OUT,paste0('module_',m,'.txt')))
+save(genes,file=file.path(OUT,'genes.Rdata'))
+```
+
+```{r show-modules, echo=FALSE, out.width='85%'}
+knitr::include_graphics(file.path(OUT,'05_miRNA_dendrogram_modules.png'))
+```
+
+# Correlate modules with CRC status
+
+```{r module-traits}
+nSamples <- nrow(datExpr)
+MEs <- WGCNA::orderMEs(WGCNA::moduleEigengenes(datExpr,moduleColors)$eigengenes)
+moduleTraitCor <- stats::cor(MEs,datTraits,use='pairwise.complete.obs',method='pearson')
+moduleTraitPvalue <- WGCNA::corPvalueStudent(moduleTraitCor,nSamples)
+write_table(data.frame(Module=rownames(moduleTraitCor),moduleTraitCor),
+            'module_trait_correlations.csv')
+write_table(data.frame(Module=rownames(moduleTraitPvalue),moduleTraitPvalue),
+            'module_trait_Pvalues.csv')
+write_table(data.frame(SampleID=rownames(MEs),MEs,check.names=FALSE),'module_eigengenes.csv')
+textMatrix <- matrix(paste0(signif(moduleTraitCor,2),'\n(',signif(moduleTraitPvalue,1),')'),
+                     nrow=nrow(moduleTraitCor),ncol=ncol(moduleTraitCor))
+export_plot('06_module_trait_heatmap',function() {
+  par(mar=c(5,7,2,2))
+  WGCNA::labeledHeatmap(Matrix=moduleTraitCor,xLabels=names(datTraits),
+    yLabels=names(MEs),ySymbols=names(MEs),colorLabels=FALSE,
+    colors=WGCNA::blueWhiteRed(50),textMatrix=textMatrix,
+    setStdMargins=FALSE,cex.text=.8,zlim=c(-1,1),main='Module-trait relationships')
+},100,100)
+```
+
+```{r show-module-traits, echo=FALSE, out.width='65%'}
+knitr::include_graphics(file.path(OUT,'06_module_trait_heatmap.png'))
+```
+
+# Calculate GS and MM and export selected modules
+
+```{r gene-significance-membership}
+# GS is the Pearson correlation between miRNA expression and CRC status.
+# MM is the Pearson correlation between miRNA expression and each module eigengene.
+MM <- stats::cor(datExpr,MEs,use='pairwise.complete.obs',method='pearson')
+MM_P <- WGCNA::corPvalueStudent(MM,nSamples)
+GS <- stats::cor(datExpr,datTraits[,'CRC',drop=FALSE],use='pairwise.complete.obs',method='pearson')
+GS_P <- WGCNA::corPvalueStudent(GS,nSamples)
+module_names <- sub('^ME','',colnames(MEs))
+geneInfo <- data.frame(probes=colnames(datExpr),moduleColor=unname(moduleColors),
+                       GS.CRC=GS[,1],p.GS.CRC=GS_P[,1],row.names=NULL)
+for (j in seq_along(module_names)) {
+  geneInfo[[paste0('MM',module_names[j])]] <- MM[,j]
+  geneInfo[[paste0('p.MM',module_names[j])]] <- MM_P[,j]
+}
+geneInfo <- geneInfo[order(geneInfo$moduleColor),]
+write_table(geneInfo,'GS_MM.csv')
+write.table(geneInfo,file.path(OUT,'GS_MM.xls'),sep='\t',row.names=FALSE,quote=TRUE,na='')
+
+# Export the union of the turquoise and brown modules.
+stopifnot(all(SELECTED_MODULES %in% names(genes)))
+selected_genes <- unique(unlist(genes[SELECTED_MODULES],use.names=FALSE))
+write_table(data.frame(miRNA=selected_genes),'WGCNA_selected_miRNAs.csv')
+writeLines(selected_genes,file.path(OUT,'WGCNA_selected_miRNAs.txt'))
+scatter_data <- do.call(rbind,lapply(SELECTED_MODULES,function(m) {
+  z <- geneInfo[geneInfo$moduleColor==m,]
+  data.frame(miRNA=z$probes,Module=m,MM=z[[paste0('MM',m)]],GS=z$GS.CRC,
+              Abs_MM=abs(z[[paste0('MM',m)]]),Abs_GS=abs(z$GS.CRC))
+}))
+write_table(scatter_data,'selected_modules_scatter_data.csv')
+scatter_stats <- do.call(rbind,lapply(SELECTED_MODULES,function(m) {
+  z <- scatter_data[scatter_data$Module==m,]
+  test <- stats::cor.test(z$Abs_MM,z$Abs_GS,method='pearson')
+  data.frame(Module=m,N=nrow(z),Pearson_r=unname(test$estimate),P_value=test$p.value)
+}))
+write_table(scatter_stats,'GS_MM_scatter_statistics.csv')
+knitr::kable(scatter_stats,row.names=FALSE)
+```
+
+# Plot GS versus MM for the turquoise and brown modules
+
+```{r gs-mm-plots}
+# Use Arial 6 pt, a 0.6 pt enclosing border and outward major/minor ticks of 2/1 pt.
+# Use a 35 x 35 mm plotting region and a 52 x 55 mm canvas including axis labels.
+draw_mm_gs <- function(m) {
+  library(grid)
+  z <- scatter_data[scatter_data$Module==m,]
+  ss <- scatter_stats[scatter_stats$Module==m,]
+  point_color <- c(turquoise='#12C8CE',brown='#EF433A')[[m]]
+  grid.newpage()
+  pushViewport(viewport(gp=gpar(fontfamily='Arial',fontsize=6,lwd=.6/.75,col='#333333',lineend='butt')))
+  pushViewport(viewport(x=unit(12,'mm'),y=unit(10,'mm'),width=unit(35,'mm'),height=unit(35,'mm'),
+                        just=c('left','bottom'),xscale=c(.275,.925),yscale=c(0,.9)))
+  grid.rect(gp=gpar(fill=NA))
+  pushViewport(viewport(clip='on',xscale=c(.275,.925),yscale=c(0,.9)))
+  grid.circle(unit(z$Abs_MM,'native'),unit(z$Abs_GS,'native'),r=unit(.16,'mm'),
+               gp=gpar(col=point_color,fill='white'))
+  popViewport()
+  major_x <- c(.3,.5,.7,.9); minor_x <- c(.4,.6,.8)
+  major_y <- seq(0,.8,.2); minor_y <- seq(.1,.9,.2)
+  grid.segments(unit(major_x,'native'),unit(0,'npc'),unit(major_x,'native'),unit(-2,'pt'))
+  grid.segments(unit(minor_x,'native'),unit(0,'npc'),unit(minor_x,'native'),unit(-1,'pt'))
+  grid.segments(unit(0,'npc'),unit(major_y,'native'),unit(-2,'pt'),unit(major_y,'native'))
+  grid.segments(unit(0,'npc'),unit(minor_y,'native'),unit(-1,'pt'),unit(minor_y,'native'))
+  grid.text(sprintf('%.1f',major_x),x=unit(major_x,'native'),y=unit(-3.8,'pt'),just='top')
+  grid.text(sprintf('%.1f',major_y),x=unit(-3.8,'pt'),y=unit(major_y,'native'),just='right')
+  grid.text('Module membership',y=unit(-7,'mm'))
+  grid.text('Gene significance',x=unit(-9,'mm'),rot=90)
+  grid.text(paste0('n = ',ss$N),x=unit(.04,'npc'),y=unit(.96,'npc'),just=c('left','top'))
+  stat_text <- paste0('r = ',sprintf('%.3f',ss$Pearson_r),', P = ',formatC(ss$P_value,format='e',digits=1))
+  if(m=='turquoise') grid.text(stat_text,x=unit(.97,'npc'),y=unit(.025,'npc'),just=c('right','bottom')) else
+    grid.text(stat_text,x=unit(.04,'npc'),y=unit(.88,'npc'),just=c('left','top'))
+  grid.text(paste0(m,' module'),y=unit(1,'npc')+unit(3,'mm'))
+  popViewport(2)
+}
+for(m in SELECTED_MODULES) {
+  stem <- paste0('07_',m,'_MM_GS')
+  export_plot(stem,function()draw_mm_gs(m),52,55)
+  grDevices::svg(file.path(OUT,paste0(stem,'.svg')),width=52/25.4,height=55/25.4,family='Arial')
+  tryCatch(draw_mm_gs(m),finally=dev.off())
+}
+```
+
+```{r show-gs-mm, echo=FALSE, out.width='45%'}
+knitr::include_graphics(file.path(OUT,paste0('07_',SELECTED_MODULES,'_MM_GS.png')))
+```
+
+# Network TOM heatmap
+
+```{r tom-heatmap}
+# Use the same network power and extract a random subset from the saved TOM.
+tom_env <- new.env()
+load(net$TOMFiles[1],envir=tom_env)
+TOM <- as.matrix(tom_env$TOM)
+block_genes <- net$blockGenes[[1]]
+stopifnot(nrow(TOM)==length(block_genes))
+diag(TOM) <- 1
+set.seed(10)
+sub_index <- sample(seq_len(nrow(TOM)),size=min(N_TOM_PLOT,nrow(TOM)))
+sub_diss <- 1-TOM[sub_index,sub_index]
+sub_tree <- hclust(as.dist(sub_diss),method='average')
+sub_colors <- moduleColors[block_genes[sub_index]]
+write_table(data.frame(miRNA=colnames(datExpr)[block_genes[sub_index]],Module=unname(sub_colors)),
+            'TOM_plot_miRNAs.csv')
+plot_diss <- sub_diss^7
+diag(plot_diss) <- NA
+heat_colors <- colorRampPalette(c('red','orange','lemonchiffon'))(250)
+export_plot('08_TOM_network_heatmap',function() {
+  WGCNA::TOMplot(plot_diss,sub_tree,sub_colors,col=heat_colors,main='Network heatmap')
+},140,140)
+```
+
+```{r show-tom, echo=FALSE, out.width='75%'}
+knitr::include_graphics(file.path(OUT,'08_TOM_network_heatmap.png'))
+```
+
+# Module eigengene network
+
+```{r eigengene-network}
+MET <- WGCNA::orderMEs(cbind(MEs,CRC=datTraits$CRC))
+export_plot('09_eigengene_network',function() {
+  WGCNA::plotEigengeneNetworks(MET,'',marDendro=c(0,4,1,2),
+    marHeatmap=c(4,4,1,2),cex.lab=.8,xLabelsAngle=90)
+},150,90)
+export_plot('10_eigengene_dendrogram',function() {
+  WGCNA::plotEigengeneNetworks(MET,'Eigengene dendrogram',marDendro=c(0,4,2,0),plotHeatmaps=FALSE)
+},110,85)
+export_plot('11_eigengene_heatmap',function() {
+  WGCNA::plotEigengeneNetworks(MET,'Eigengene adjacency heatmap',
+    marHeatmap=c(4,5,2,2),plotDendrograms=FALSE,xLabelsAngle=90)
+},110,100)
+```
+
+```{r show-eigengenes, echo=FALSE, out.width='75%'}
+knitr::include_graphics(file.path(OUT,c('09_eigengene_network.png',
+  '10_eigengene_dendrogram.png','11_eigengene_heatmap.png')))
+```
+
+# Save analysis objects and the session environment
+
+```{r save-results}
+saveRDS(list(expression=expression,metadata=metadata,datExpr=datExpr,datTraits=datTraits,
+  sft=sft,power=power,network=net,moduleColors=moduleColors,MEs=MEs,
+  moduleTraitCor=moduleTraitCor,moduleTraitPvalue=moduleTraitPvalue,
+  geneInfo=geneInfo,selected_modules=SELECTED_MODULES,selected_miRNAs=selected_genes),
+  file.path(OUT,'WGCNA_analysis.rds'))
+input_paths <- c(GEO_FILE,ANNOTATION_FILE)
+write_table(data.frame(File=normalizePath(input_paths,winslash='/'),
+                       MD5=unname(tools::md5sum(input_paths))),'input_manifest.csv')
+capture.output(sessionInfo(),file=file.path(OUT,'sessionInfo.txt'))
+cat('Samples:',nrow(datExpr),'\nmiRNAs:',ncol(datExpr),'\nPower:',power,
+    '\nSelected module miRNAs:',length(selected_genes),'\nOutput:',OUT,'\n')
+sessionInfo()
+```
